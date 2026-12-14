@@ -1,0 +1,21 @@
+library(data.table)
+read=function(j)fread(sprintf('../adaptation/data/af_table_countries_hws%d.csv',j),colClasses=list(character='year'),na.strings=c('NA','NaN'))
+a=read(0);b=read(1)
+stopifnot(identical(a$country,b$country),identical(a$year,b$year))
+w=a[,.(country,period=year,plan=hws,without=AN)]
+w[,with_plan:=b$AN]
+w[,gain:=without-with_plan]
+cov=fread('../adaptation/data/eu_countries.csv')
+x=merge(w[period=='period2',.(country,avoided_per100k=gain)],cov[,.(country=sub('United Kingdom','UK',countryname),start=HWSstart,metadata_avoided_per100k= -ANdiff)],by='country')
+stopifnot(nrow(x)==14)
+k=w[!period%in%c('period1','period2')&is.finite(gain)&plan==1]
+r=k[order(period),.(observed_blocks=.N,first_block=period[1],last_block=period[.N],first_gain=gain[1],last_gain=gain[.N],block_mean=mean(gain)),country]
+r=merge(r,x[,.(country,start,avoided_per100k,metadata_avoided_per100k)],by='country')
+r[,gap:=avoided_per100k-metadata_avoided_per100k]
+r[,contribution_pct:=100*gap/sum(gap)]
+fwrite(r,'results/E2_attribution.csv')
+s=rbindlist(lapply(c('all','two_blocks','three_blocks','without_sweden'),function(j){
+ v=switch(j,all=r,two_blocks=r[observed_blocks>=2],three_blocks=r[observed_blocks>=3],without_sweden=r[country!='Sweden'])
+ v[,.(set=j,areas=.N,archive=mean(avoided_per100k),metadata=mean(metadata_avoided_per100k),gap=mean(gap),mean_first_block=mean(first_gain))]
+}))
+print(s);fwrite(s,'results/E2_sensitivity.csv')

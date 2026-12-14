@@ -1,0 +1,99 @@
+library(data.table);library(fixest);setFixest_nthreads(1)
+readdep=function(file)fread(file,colClasses=list(character='dep'))
+t=readdep('data/temperature.csv')[month(date)%in%5:9]
+f=readdep('data/forecast.csv')
+f[,valid:=date+lead]
+u=merge(f,t,by.x=c('dep','valid'),by.y=c('dep','date'))
+stopifnot(nrow(u)==nrow(f),!anyDuplicated(u,by=c('dep','date','lead')))
+e=merge(u,readdep('data/eligible.csv')[,.(dep,date,alert)],by=c('dep','date'))
+fwrite(e[,.(scheduled=.N,complete=sum(hours==24),max_bias=mean((maximum-high)[hours==24]),min_bias=mean((minimum-low)[hours==24]),max_mae=mean(abs(maximum-high)[hours==24]),min_mae=mean(abs(minimum-low)[hours==24])),.(lead,alert)],'results/E1_accuracy.csv')
+d=merge(merge(t,readdep('data/outcomes.csv'),by=c('dep','date'),all.x=T),readdep('results/E1_centres.csv')[,.(dep,population)],by='dep')
+setorder(d,dep,date)
+d[,yr:=year(date)]
+stopifnot(nrow(d)==96*153*3,all(d[,all(diff(date)==1),.(dep,yr)]$V1))
+d[,rate:=n*1e5/population]
+for(h in c(7,8,28,90)) d[,(paste0('y',h)):=shift(frollsum(rate,h,align='left'),type='lead'),.(dep,yr)]
+d=d[month(date)%in%6:8]
+out=list()
+for(q in c(.85,.90,.95)){
+ d[,hot:=high>=quantile(high,q),dep]
+ d[,warm:=low>=quantile(low,q),dep]
+ d[,moderate:=between(high,quantile(high,.25),quantile(high,.75))&between(low,quantile(low,.25),quantile(low,.75)),dep]
+ d[,group:=fcase(hot&warm,'both',hot,'day',moderate,'moderate')]
+ d[,spell:=hot&shift(hot,type='lead')&shift(hot,2,type='lead')&!shift(hot),.(dep,yr)]
+ d[,quiet:=moderate&!shift(hot)&!shift(hot,type='lead')&!shift(hot,2,type='lead'),.(dep,yr)]
+ for(common in c(FALSE,TRUE))for(h in c(8,7,28,90)){
+ if(common&&h==8)next
+ v=copy(d)
+ if(common)v=v[is.finite(y90)]
+ v[,y:=get(paste0('y',h))]
+ if(h!=8)v[,group:=fcase(spell==TRUE,'spell',quiet==TRUE,'moderate')]
+ v=v[!is.na(group)&is.finite(y)]
+ v=v[,if(uniqueN(group)==ifelse(h==8,3,2)).SD,dep]
+ if(nrow(v)==0||uniqueN(v$dep)<3)next
+ m=feols(y~i(group,ref='moderate')|dep^yr+date,v,vcov=~dep+date,notes=F)
+ out[[length(out)+1]]=data.table(q,h,common,term=names(coef(m)),areas=uniqueN(v$dep),events=sum(v$group!='moderate'),rows=nobs(m),delta=coef(m),se=se(m))
+ }}
+fwrite(rbindlist(out),'results/C1_C4_france.csv')
+b=fread('../cohorts/results/B1_flow.csv')
+b[,missing:=enrolled-measured]
+b[,lower:=stunted/enrolled]
+b[,upper:=(stunted+missing)/enrolled]
+fwrite(b,'results/B1_bounds.csv')
+pm=jsonlite::fromJSON('../maternal_nutrition/data/sp_pm_2022_24.json')$hourly
+a=data.table(stamp=as.POSIXct(pm$time,format='%Y-%m-%dT%H:%M',tz='UTC'),value=pm$pm2_5)
+cetesb=fread('CETESB.csv')
+stopifnot(!anyDuplicated(cetesb$date),all(cetesb$city_stations<=18))
+z=rbindlist(lapply(c(-3,0),function(offset){
+ daily=a[,.(cams=mean(value),n=.N),.(date=as.IDate(stamp+3600*offset,tz='UTC'))]
+ y=merge(cetesb,daily[n==24],by='date')
+ stopifnot(nrow(y)==49,all(is.finite(y$cams)))
+ y[,offset_hours:=offset]
+ y}))
+fwrite(z,'results/A3_cams.csv')
+fwrite(z[,.(days=.N,bias=mean(cams-mean),mae=mean(abs(cams-mean)),correlation=cor(cams,mean),median_station_bias=mean(cams-median)),.(offset_hours,table)],'results/A3_validation.csv')
+print(z[,.(.N,mean(cams),mean(mean),mean(abs(cams-mean)),cor(cams,mean)),offset_hours])
+c2=fread('../mortality_food/results/C2_linked.csv')[monitors>=2]
+res=rbindlist(lapply(c(.75,.8,.85,.9,.95),function(q){
+ g=as.data.table(expand.grid(t=quantile(c2$heat,c(.5,q)),p=quantile(c2$pm25,c(.5,q))))
+ g[,days:=sapply(1:4,function(i)c2[abs(heat-g$t[i])<.4*sd(heat)&abs(pm25-g$p[i])<.4*sd(pm25),.N])]
+ g[,percentile:=q]
+ g}))
+fwrite(res,'results/C2_overlap.csv')
+print(res[,min(days),percentile])
+d=copy(c2)
+r=res[percentile==.9,.(temp=t,pm25=p,index_days=days,min_monitors=2)]
+if(min(r[min_monitors==2,index_days])>=10){
+ d[,`:=`(dayindex=as.numeric(date-min(date)),dow=factor(weekdays(date)),block=format(date,'%Y-%m'))]
+ out=rbindlist(lapply(c(15,21),function(nk){
+  m=mgcv::gam(future_cases~te(heat,pm25,k=c(5,5))+s(dayindex,k=nk)+dow+holiday+offset(log(denom)),data=d,family=quasipoisson(),method='REML')
+  stopifnot(m$converged)
+  X=predict(m,type='lpmatrix');score=rowsum(X*(d$future_cases-fitted(m)),d$block)
+  H=m$Vp/m$sig2; V=H%*%crossprod(score)%*%H
+  pair=r[min_monitors==2]
+  predictgrid=lapply(1:4,function(i){
+   design=predict(m,transform(d,heat=pair$temp[i],pm25=pair$pm25[i],denom=1),type='lpmatrix')
+   risk=drop(exp(design%*%coef(m)))
+   c(mean(risk),colMeans(design*risk))
+  })
+  contrast=rbind(heat_only=c(-1,1,0,0),pm_only=c(-1,0,1,0),joint=c(-1,0,0,1),interaction=c(1,-1,-1,1))
+  effect=contrast%*%do.call(rbind,predictgrid)
+  se=sqrt(diag(effect[,-1]%*%V%*%t(effect[,-1])))
+  data.table(k=nk,contrast=rownames(effect),rd=effect[,1],se=se,lower=effect[,1]-1.96*se,upper=effect[,1]+1.96*se,month_blocks=nrow(score))
+ }))
+ fwrite(out,'results/C2_two_sites.csv')
+}
+mon=fread('results/A3_monitor.csv')
+daily=a[,.(cams=mean(value),n=.N),.(date=as.IDate(stamp-10800,tz='UTC'))]
+p=merge(mon,daily[n==24],by='date')
+p[,yr:=year(date)]
+p[,month:=month(date)]
+p[,':='(ic=index-mean(index),cc=cams-mean(cams)),.(yr,month)]
+fwrite(p[,.(days=.N,median_sites=as.numeric(median(sites)),rho=cor(index,cams,method='spearman'),within_month_rho=cor(ic,cc,method='spearman')),yr],'results/A3_rank.csv')
+maps=readdep('data/decisions.csv')[dep!='99']
+maps=dcast(maps,dep+date~clock+period,value.var='color')[prior_J<=2&prior_J1==2]
+maps[,alert:=as.integer(`14_J1`>=3)]
+stopifnot(nrow(maps)==1384)
+allforecast=merge(u,maps[,.(dep,date,alert)],by=c('dep','date'))
+stopifnot(nrow(allforecast)==3*1384)
+fwrite(allforecast[,.(n=.N,valid=sum(hours==24),max_mae=mean(abs(maximum-high)[hours==24]),min_mae=mean(abs(minimum-low)[hours==24])),.(lead,alert)],'results/E1_all_forecasts.csv')

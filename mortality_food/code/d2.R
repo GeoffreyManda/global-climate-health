@@ -1,0 +1,22 @@
+library(data.table);setDTthreads(2)
+out=rbindlist(lapply(c('started','stopped','restarted'),function(group){
+ x=fread(cmd=paste0("unzip -p data/IRS.zip '*/data/IRS ",group," *.csv'"))
+ x[,elapsed:=get(names(x)[4])]
+ x[,t:=year(monthyear_date)*12+month(monthyear_date)]
+ stopifnot(!anyDuplicated(x,by=c('site','t')),all(x$cases<=x$tested))
+ current=x[elapsed%in%1:6,.(site,t,cases,tested,precip_lag,proportion_rdt)]
+ prior=x[elapsed==0,.(site,t=t+12,prev=cases,prevtests=tested,prain=precip_lag,prdt=proportion_rdt)]
+ a=merge(current,prior,by=c('site','t'))
+ a[,action:=group]
+ a
+}))
+fwrite(out,'results/D2_paired_months.csv')
+r=out[,{
+ s=.SD
+ d=function(z)sum(z$cases)/sum(z$tested)-sum(z$prev)/sum(z$prevtests)
+ j=sapply(unique(site),function(k)d(s[site!=k]))
+ .(sites=uniqueN(site),pairs=.N,prior_tests=sum(prevtests),post_tests=sum(tested),prior_cases=sum(prev),post_cases=sum(cases),
+ difference_positivity=d(s),loo_low=min(j),loo_high=max(j),mean_rain_delta=mean(precip_lag-prain),mean_rdt_delta=mean(proportion_rdt-prdt))
+},by=action]
+print(r)
+fwrite(r,'results/D2_positivity.csv')

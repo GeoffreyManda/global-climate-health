@@ -1,0 +1,43 @@
+library(haven);library(data.table)
+f=Sys.glob("../inputs/tanzania/*14.zip")
+getd=function(i)as.data.table(read_dta(unz(f,paste0(i,".dta"))))
+r=getd("hh_sec_b");v=getd("hh_sec_v");z=getd("npsy5.child.anthro");i=getd("hh_sec_a")
+library(survey);options(survey.lonely.psu="adjust")
+d=getd("hh_sec_d")
+key=c("y5_hhid","indidy5")
+mom=Reduce(function(x,y)merge(x,y,by=key),list(r[hh_b02==2&between(hh_b04,20,49),.(y5_hhid,indidy5,age=as.numeric(hh_b04))],v[,.(y5_hhid,indidy5,kg=as.numeric(hh_v05),cm=as.numeric(hh_v06))],d[,.(y5_hhid,indidy5,preg=as.numeric(hh_d36a))]))
+setnames(mom,"indidy5","mid")
+x=merge(z[between(age_months,6,59)],r[hh_b15_1==96&hh_b15_2>0,.(y5_hhid,indidy5,mid=as.numeric(hh_b15_2),sex=as.numeric(hh_b02))],by=key)
+x=merge(x,mom,by=c("y5_hhid","mid"))
+x=merge(x,i[,.(y5_hhid,reg=as.numeric(hh_a01_1),t=as.numeric(int_month_year),psu=y5_cluster,strata=strataid,wt=y5_crossweight,rural=as.numeric(y5_rural))],by="y5_hhid")
+x[,bmi:=kg/(cm/100)^2]
+stopifnot(!anyDuplicated(x,by=key))
+flow=c(sum(between(z$age_months,6,59)),nrow(x),x[preg==2,.N])
+x=x[preg==2&between(cm,120,210)&between(kg,25,200)&between(bmi,12,65)&!is.na(stunt)]
+fwrite(data.table(stage=c("age eligible","linked age eligible mothers","confirmed nonpregnant","complete plausible"),n=c(flow,nrow(x))),"results/B4_flow.csv")
+w=jsonlite::fromJSON("data/regions.json",simplifyVector=FALSE)
+wx=rbindlist(lapply(seq_along(w),function(j){
+ a=w[[j]]$daily; dates=as.IDate(unlist(a$time));tmp=unlist(a$temperature_2m_max)
+ stopifnot(length(tmp)==1461,!anyNA(tmp))
+ ends=as.IDate(seq(as.Date("2020-12-01"),by="month",length.out=14))-1
+ data.table(reg=c(1:26,51:55)[j],t=1:14,temp=frollmean(tmp,365)[match(ends,dates)],days=frollsum(as.numeric(tmp>=35),365)[match(ends,dates)])}))
+wx[,delta:=temp-mean(temp),reg]
+x=merge(x,wx,by=c("reg","t"),all.x=T)
+stopifnot(!anyNA(x$temp),all(x$wt>0))
+x[,':='(ow=as.numeric(bmi>=25),st=as.numeric(stunt),kid=as.numeric(age_months))]
+x[,':='(joint=ow*st,onlymother=ow*(1-st),onlychild=st*(1-ow),neither=(1-st)*(1-ow),obesejoint=(bmi>=30)*st)]
+x[,rw:=wt/.N,y5_hhid]
+des=svydesign(~psu,weights=~wt,nest=T,data=x)
+est=svymean(~joint+ow+st+onlymother+onlychild+neither+obesejoint,des)
+ex=svycontrast(est,quote(joint-ow*st))
+pr=function(o)data.table(measure=names(coef(o)),estimate=coef(o)*100,se=SE(o)*100,lo=confint(o)[,1]*100,hi=confint(o)[,2]*100)
+out=rbind(pr(est),pr(ex))
+out[measure=="contrast",measure:="excess"]
+fwrite(out,"results/B4_states.csv")
+fwrite(x[,.(dyads=.N,households=uniqueN(y5_hhid),events=sum(joint),psus=uniqueN(psu),regions=uniqueN(reg),sd_temp=sd(delta))],"results/B4_support.csv")
+model=function(n,design,term){
+ fm=as.formula(paste("joint~",term,"+factor(reg)+factor(t)+age+kid+sex+rural"))
+ mod=svyglm(fm,design=design)
+ data.table(model=n,term=term,beta_pp=coef(mod)[term]*100,se_pp=SE(mod)[term]*100,lo=confint(mod)[term,1]*100,hi=confint(mod)[term,2]*100)}
+fwrite(rbind(model("mean",des,"temp"),model("days",des,"days"),model("equal_household",svydesign(~psu,weights=~rw,nest=T,data=x),"temp")),"results/B4_models.csv")
+source('code/strata.R')

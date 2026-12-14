@@ -1,0 +1,15 @@
+cff-version: 1.2.0
+message: "Cite this release and the original studies and datasets used in your analysis."
+title: "Global climate and health"
+authors:
+  - family-names: Manda
+    given-names: Geoffrey
+type: software
+version: 1.0.0
+repository-code: "https://github.com/GeoffreyManda/global-climate-health"
+keywords:
+  - epidemiology
+  - climate change
+  - nutrition
+  - mortality
+  - causal inference

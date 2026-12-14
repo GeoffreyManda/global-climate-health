@@ -1,0 +1,6 @@
+source('code/heat.R')
+source('code/weather.R')
+out=rbindlist(lapply(c(7,14),function(L)prepare(pairs,ref,y,L,7,TRUE,summer=TRUE)))
+fwrite(out,'results/C1_summer.csv')
+r=prepare(pairs,ref,y,90,7,FALSE,TRUE)
+fwrite(r,'results/C4_noJuly1995.csv')

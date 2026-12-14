@@ -1,0 +1,53 @@
+# Public example only. Run from interventions after fetching the pinned repo files.
+setwd('data/review')
+.libPaths(c(normalizePath('lib'),.libPaths()))
+library(dlnm);library(mixmeta);library(splines);library(lubridate)
+library(data.table);setDTthreads(2)
+src=readLines('mcc_ccattr_NCC_MainAnalysis.R')
+stopifnot(grepl('10cities_data',src[21]),src[124]=='}')
+eval(parse(text=src[21:124]))
+stopifnot(mvmlall$converged)
+source('mcc_ccattr_NCC_fhempel_main.R')
+source('mcc_ccattr_NCC_fhempel_corr.R')
+load('TmeanModelled.RData')
+series=function(a){
+ a=as.data.table(a)[,.(ta=mean(ta)),by=.(city,model=sub('_r.*','',model),date)]
+ setorder(a,city,model,date)
+ split(a,by=c('city','model'))
+}
+histories=series(tmean_hist);natural=series(tmean_nat)
+stopifnot(setequal(names(histories),names(natural)),length(histories)==100)
+estimate=function(key){
+ h=histories[[key]];n=natural[[key]]
+ i=match(h$city[1],names(listdata))
+ obs=as.data.frame(listdata[[i]])
+ months=listmonthmat[i,]
+ s=obs[obs$month%in%months,]
+ theta=blupall[[i]]$blup
+ cen=mintempcity[i]
+ probs=c(.9,.95,.975,.99)
+ thresh=quantile(s$tmean,probs,na.rm=T)
+ b=function(t)onebasis(t,fun='ns',knots=quantile(s$tmean,c(.5,.9),na.rm=T),Boundary.knots=range(s$tmean,na.rm=T))
+ obs$key=format(obs$date,'%m-%d')
+ usual=tapply(obs$deaths,obs$key,mean,na.rm=T)
+ stopifnot(identical(h$date,n$date))
+ cal=fhempel_main(obs[c('date','tmean')],as.data.frame(h[,.(date,ta)]),output='correction')
+ corr=cal; environment(fhempel_corr)=environment()
+ scenario=function(a){
+ a=a[format(date,'%m-%d')!='02-29']
+ w=fhempel_corr(as.data.frame(a[,.(date,ta)]),cal)
+ w=w[month(w$date)%in%months,]
+ stopifnot(setequal(unique(year(w$date)),1991:2018),!anyDuplicated(w$date))
+ base=usual[format(w$date,'%m-%d')]
+ effect=drop(sweep(b(w$ta),2,as.numeric(b(cen)),'-')%*%theta)
+ an=base*(1-exp(-effect))*(w$ta>cen)/28
+ stopifnot(all(is.finite(an)))
+ data.table(q=probs,all_heat=sum(an),below=sapply(thresh,function(t)sum(an[w$ta<t])),above=sapply(thresh,function(t)sum(an[w$ta>=t])))
+ }
+ f=scenario(h);u=scenario(n)
+ data.table(example_city=h$city[1],model=h$model[1],q=probs,threshold=thresh,optimum=cen,total=f$all_heat-u$all_heat,lower_band=f$below-u$below,upper_band=f$above-u$above)
+}
+res=rbindlist(lapply(names(histories),estimate))
+stopifnot(nrow(res)==400,max(abs(res$total-res$lower_band-res$upper_band))<1e-8)
+fwrite(res,'../../results/F1_example_bands.csv')
+print(res[,.(n=.N,below=sum(lower_band)/10,above=sum(upper_band)/10,total=sum(total)/10),q])

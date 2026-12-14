@@ -1,0 +1,46 @@
+library(data.table);library(fixest);setFixest_nthreads(1)
+s=rbindlist(lapply(Sys.glob('data/201[5-8]_IRS*.csv'),fread))
+s[,clinic:=fcase(village%in%c('Mess','Bonksville','Mess (Riverside)','Bonks Ville','B Compound'),'Factory',village%in%c('Mlambe','Paxman','Mangulenje Senior','Mlambe Seniors'),'Mangulenje',village=='Sande Ranch','Lengwe',village%in%c('Mechanical Pool','Old School (Mechanical Pool)','Old School'),'Mwanza',village%in%c('Alumenda Seniors','Alumenda Senior'),'Alumenda',village%in%c('Post Office','D Compound'),'Nkombedzi',default=village)]
+s[,round:=year(date_start)]
+s[,opening:=min(date_start),round]
+s[,lag:=as.integer(date_start-opening)]
+r=s[,.(start=min(lag),median_start=lag[order(lag)][which(cumsum(target_spray[order(lag)])>=sum(target_spray)/2)[1]],target=sum(target_spray),sprayed=sum(sprayed),opening=opening[1]),.(round,clinic)]
+r[,landmark:=as.IDate(format(opening+30,'%Y-%m-01'))]
+r[,landmark:=as.IDate(format(landmark+32,'%Y-%m-01'))]
+r[,t:=year(landmark)*12+month(landmark)]
+c=fread('data/Malaria_reformatted_14-18.csv')
+p=fread('data/expected_population.csv')
+stopifnot(nrow(c)==420,!anyDuplicated(p,by=c('year','village')),all(c$cases_on+c$cases_off==c$total_cases),nrow(r)==28)
+d=merge(c,p,by=c('year','village'))
+d[,date:=as.IDate(date,format='%d/%m/%Y')]
+d[,t:=year(date)*12+month(date)]
+stopifnot(!anyDuplicated(d,by=c('t','village')),all(d$exp_population>0))
+d[,days:=as.integer(as.IDate(format(date+32,'%Y-%m-01'))-date)]
+j=merge(r,d[,.(clinic=village,tm=t,cases_on,cases_off,exp_population,days)],by='clinic',allow.cartesian=T)
+j[,period:=fcase(tm>=t&tm<t+6,'after',tm>=t-12&tm<t-6,'baseline',tm>=t-6&tm<t,'preceding')]
+j=j[!is.na(period),.(cases=sum(cases_on),external=sum(cases_off),py=sum(exp_population*days/365.25),months=.N),.(clinic,round,period)]
+w=merge(r,dcast(j,clinic+round~period,value.var=c('cases','external','py','months')),by=c('clinic','round'))
+w[,early:=as.integer(start<30)]
+fwrite(w,'results/D2_rounds.csv')
+print(w[,.(early=sum(early),median_early=sum(median_start<30),tmax=max(start),months=min(months_after),exposure_day=landmark[1]),round])
+w=w[months_after==6&months_baseline==6]
+w[,':='(base=1000*cases_baseline/py_baseline,post=1000*cases_after/py_after)]
+w[,delta:=post-base]
+fwrite(w[,.(catchment_rounds=.N,case_count=sum(cases_after),py=sum(py_after),rate=1000*sum(cases_after)/sum(py_after),baseline_rate=1000*sum(cases_baseline)/sum(py_baseline),equal_site_change=mean(delta)),early],'results/D2_rates.csv')
+est=function(x,spec){
+ x=copy(x)
+ if(spec=='median')x[,early:=as.integer(median_start<30)]
+ if(spec=='sixty')x[,early:=as.integer(start<60)]
+ if(spec=='twenty')x[,early:=as.integer(start<20)]
+ if(spec=='weighted')x[,wt:=py_after] else x[,wt:=1]
+ form=switch(spec,baseline='base~early|round',post='post~early|round',within='delta~early|round+clinic',external='I(external_after-external_baseline)~early|round','delta~early|round')
+ m=feols(as.formula(form),x,weights=~wt,notes=F)
+ unname(coef(m)['early'])
+}
+v=rbindlist(lapply(c('main','median','twenty','sixty','baseline','post','within','weighted','external'),function(k){
+ y=est(w,k);b=sapply(unique(w$clinic),function(a)est(w[clinic!=a],k))
+ se=sqrt(6/7*sum((b-mean(b))^2))
+ data.table(test=k,estimate=y,se=se,lo=y-qt(.975,6)*se,hi=y+qt(.975,6)*se,min_omit=min(b),max_omit=max(b))
+}))
+fwrite(v,'results/D2_timing.csv')
+source('allocation.R')

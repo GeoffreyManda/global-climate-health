@@ -1,0 +1,31 @@
+library(data.table)
+d=fread('data/dallas_harris_tarrant_annual_claimsemployment.csv')
+stopifnot(nrow(d)==30,!anyDuplicated(d,by=c('county','Year')),all(d$Employment>0))
+d[,':='(t=Year-2013,post=as.numeric(Year>=2016),treated=as.numeric(county=='Dallas'),since=pmax(0,Year-2016),coverage=c(.805,.80,.81,.81,.82,.82)[Year-2012])]
+d[,den:=Employment*coverage]
+d[,rate:=10000*n_claims/den]
+fwrite(d[Year<=2018,.(county,Year,n_claims,den,rate)],'results/E4_rates.csv')
+fit=function(ctl,spec){
+ y=d[county%in%c(ctl,'Dallas')&Year<=if(spec=='extended')2022 else 2018]
+ if(spec%in%c('unadjusted_coverage','extended'))y[,den:=Employment]
+ if(spec=='coverage82')y[Year==2016,den:=Employment*.82]
+ form='n_claims~(t+post+since)*treated+average_tmean'
+ if(spec=='no_weather')form='n_claims~(t+post+since)*treated'
+ if(spec=='common_trend')form='n_claims~t+post*treated+average_tmean'
+ m=glm(as.formula(form),offset=log(den),family=quasipoisson(),data=y)
+ stopifnot(m$converged,all(is.finite(coef(m))))
+ b=coef(m);vc=vcov(m)
+ a=y[county=='Dallas'&Year%in%2016:2018][order(Year)]
+ x=model.matrix(delete.response(terms(m)),a)
+ x0=x;x0[,intersect(c('post:treated','since:treated'),colnames(x0))]=0
+ n=as.numeric(exp(x%*%b));cf=as.numeric(exp(x0%*%b))
+ grad=colMeans(x*n-x0*cf)*10000
+ err=sqrt(as.numeric(t(grad)%*%vc%*%grad))
+ dx=mean(n-cf)*10000
+ step=b['post:treated'];se=sqrt(vc['post:treated','post:treated'])
+ q=qt(.975,m$df.residual)
+ data.table(control=ctl,model=spec,years=uniqueN(y$Year),df=m$df.residual,step_rr=exp(step),normal_low=exp(step-1.96*se),normal_high=exp(step+1.96*se),t_low=exp(step-q*se),t_high=exp(step+q*se),change_10k=dx,change_low=dx-q*err,change_high=dx+q*err)
+}
+out=rbindlist(lapply(c('Tarrant','Harris'),function(k)rbindlist(lapply(c('original','no_weather','coverage82','unadjusted_coverage','common_trend','extended'),function(j)fit(k,j)))))
+fwrite(out,'results/E4_comparisons.csv')
+print(out[model=='original'])

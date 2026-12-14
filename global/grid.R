@@ -1,0 +1,61 @@
+library(data.table);library(sf);library(fixest)
+setDTthreads(2);setFixest_nthreads(1)
+n=ncdf4::nc_open('../mortality_food/data/tair.nc')
+la=n$dim$lat$vals;lo=n$dim$lon$vals
+dates=as.IDate(n$dim$time$vals/24,origin="1800-01-01")
+stopifnot(n$var$air$units=='degK',all(diff(la)<0))
+ix=which(year(dates)>=1961&year(dates)<=2024)
+a=ncdf4::ncvar_get(n,'air',start=c(1,1,min(ix)),count=c(-1,-1,length(ix)))-273.15
+ncdf4::nc_close(n)
+dim(a)=c(length(lo)*length(la),length(ix))
+stopifnot(all(is.finite(a)),ncol(a)==64*12)
+countries=rnaturalearth::ne_countries(scale=50,returnclass='sf')
+frame=fread('../results/screening_frame.csv')
+countries$iso3=ifelse(countries$iso_a3_eh=='-99',countries$adm0_a3,countries$iso_a3_eh)
+countries$iso3[countries$adm0_a3=='KOS']='XKX'
+countries=countries[countries$iso3%in%frame$iso3,'iso3']
+st_crs(countries)=NA
+countries=st_make_valid(countries)
+cent=as.data.table(expand.grid(x=ifelse(lo>=180,lo-360,lo),y=la))
+cent[,cell:=.I]
+cent=rbind(cent,cent[x== -180,.(x=180,y,cell)])
+edges=c(90,(la[-1]+head(la,-1))/2,-90)
+rect=function(i){
+ x=cent$x[i];j=match(cent$y[i],la);l=max(-180,x-.9375);r=min(180,x+.9375);u=edges[j];b=edges[j+1]
+ st_polygon(list(matrix(c(l,b,r,b,r,u,l,u,l,b),ncol=2,byrow=T)))}
+grid=st_sf(cell=cent$cell,geometry=st_sfc(lapply(seq_len(nrow(cent)),rect)))
+pieces=st_intersection(countries,grid)
+pieces$wt=as.numeric(st_area(pieces))*cos(cent$y[pieces$cell]*pi/180)
+weights=as.data.table(st_drop_geometry(pieces))[wt>0,.(wt=sum(wt)),.(iso3,cell)]
+weights[,wt:=wt/sum(wt),iso3]
+fwrite(weights,'results/area_weights.csv')
+M=Matrix::sparseMatrix(i=match(weights$iso3,unique(weights$iso3)),j=weights$cell,x=weights$wt,dims=c(uniqueN(weights$iso3),nrow(a)))
+annual=as.matrix(M%*%a)
+v=data.table(iso3=rep(unique(weights$iso3),length(ix)),date=rep(dates[ix],each=nrow(annual)),temp=c(annual))
+v=v[,.(temp=mean(temp)),.(iso3,yr=year(date))]
+v[,anom:=temp-mean(temp[between(yr,1991,2020)]),iso3]
+fwrite(v,'results/annual_grid.csv')
+v[,yr:=yr+1]
+v=merge(v,frame[,.(iso3,region)],by='iso3')
+j=as.data.table(readxl::read_excel('../maternal_nutrition/data/jme.xlsx',sheet=2))[Stratifier=='Total']
+j=j[,.(iso3=`ISO code`,yr=as.integer(floor(as.numeric(`Year*`))),stunting=as.numeric(Stunting),wasting=as.numeric(Wasting))]
+j=j[,.(stunting=mean(stunting,na.rm=T),wasting=mean(wasting,na.rm=T)),.(iso3,yr)]
+q=as.data.table(jsonlite::fromJSON('../maternal_nutrition/data/fies.json')[[2]])[,.(iso3=countryiso3code,yr=as.integer(date),fies=value)]
+d=fread('results/D3_annual.csv')[,.(iso3,yr,price,share)]
+x=Reduce(function(x,y)merge(x,y,by=c('iso3','yr'),all.x=T),list(v,j,q,d))
+setorder(x,iso3,yr)
+x[,':='(future=shift(anom,2,type='lead'),mean3=frollmean(anom,3)),iso3]
+stopifnot(!anyDuplicated(x,by=c('iso3','yr')))
+fwrite(x[is.finite(price)|is.finite(share)|is.finite(fies)|is.finite(stunting)|is.finite(wasting)],'results/nutrition_panel.csv')
+models=list()
+for(k in c('stunting','wasting','fies','price','share')){
+ for(spec in c('base','region','trend','future','mean3')){
+ tr=if(spec%in%c('future','mean3'))spec else 'anom'
+ fe=switch(spec,region='iso3+region^yr',trend='iso3[yr]+yr','iso3+yr')
+ u=x[is.finite(get(k))&is.finite(get(tr))]
+ u=u[,if(.N>=ifelse(spec=='trend',3,2)).SD,iso3]
+ m=feols(as.formula(paste(k,'~',tr,'|',fe)),u,vcov=~iso3,notes=F)
+ ci=confint(m)
+ models[[length(models)+1]]=data.table(outcome=k,model=spec,areas=uniqueN(u$iso3[fixest::obs(m)]),n=nobs(m),first=min(u$yr[fixest::obs(m)]),last=max(u$yr[fixest::obs(m)]),estimate=coef(m)[1],se=se(m)[1],low=as.numeric(ci[1]),high=as.numeric(ci[2]))
+ }}
+fwrite(rbindlist(models),'results/nutrition_models.csv')

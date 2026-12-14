@@ -1,0 +1,50 @@
+library(data.table);setDTthreads(2)
+p=fread('results/E1_pairs.csv')
+checks=list()
+for(k in c('outcome','pre','change','follow','prior_change')){
+ for(span in c(7,14,28)){
+  for(shift0 in c(0,floor(span/2))){
+   u=p[is.finite(get(k))]
+   u[,g:=as.integer(date+shift0)%/%span]
+   b=sapply(unique(u$g),function(a)u[g!=a,mean(get(k))])
+   groups=length(b);se=sqrt((groups-1)/groups*sum((b-mean(b))^2))
+   v=mean(u[[k]]);q=qt(.975,groups-1)
+   checks[[length(checks)+1]]=data.table(outcome=k,span,shift0,n=nrow(u),groups,delta=v,se,low=v-q*se,high=v+q*se)
+  }
+ }
+}
+fwrite(rbindlist(checks),'results/E1_dependence.csv')
+out=rbindlist(lapply(unique(c(p$dep_a,p$dep_b)),function(i){
+ u=p[dep_a!=i&dep_b!=i]
+ u[,.(omitted=i,n=.N,delta=mean(outcome),adjusted=mean(change),pop_delta=weighted.mean(outcome,population_a))]
+}))
+fwrite(out,'results/E1_omit.csv')
+# Cross-year diagnostic for the subset with same-day, same-status overlap.
+source_data=fread('data/eligible.csv',colClasses=list(character='dep'))[both==T]
+f=fread('data/forecast.csv',colClasses=list(character='dep'))[hours==24,.(fmax=maximum[lead==1][1],fmin=minimum[lead==1][1],mx=mean(maximum),mn=mean(minimum),days=.N),.(dep,date)][days==3]
+x=merge(source_data,f,by=c('dep','date'))
+x=x[,if(uniqueN(alert)==2).SD,.(date,caution)]
+x[,month:=factor(month(date))]
+x[,pop:=log(population)]
+stopifnot(uniqueN(x$yr)==3)
+features='caution+fmax+fmin+mx+mn+lagmax+lagmin+pop+pre'
+x[,fold:=yr]
+r=rbindlist(lapply(unique(x$fold),function(j){
+ tr=x[fold!=j];test=x[fold==j]
+ ps=glm(as.formula(paste('alert~',features)),data=tr,family=binomial())
+ m=lm(as.formula(paste('outcome~alert+',features)),data=tr)
+ stopifnot(ps$converged)
+ test[,pr:=as.numeric(predict(ps,test,type='response'))]
+ test[,mu1:=as.numeric(predict(m,transform(test,alert=1)))]
+ test[,mu0:=as.numeric(predict(m,transform(test,alert=0)))]
+ test
+}))
+stopifnot(all(is.finite(r$pr)),all(is.finite(r$mu1)),all(is.finite(r$mu0)))
+fwrite(r[,.(n=.N,mean_score=mean(pr),min_score=min(pr),max_score=max(pr),observed_rate=mean(alert),brier=mean((alert-pr)^2)),yr],'results/M1_prediction.csv')
+s=rbindlist(lapply(c(.05,.1,.2),function(cut){
+ a=r[between(pr,cut,1-cut)]
+ a[,score:=mu1-mu0+alert*(outcome-mu1)/pr-(1-alert)*(outcome-mu0)/(1-pr)]
+ a[,weight:=ifelse(alert==1,1/pr,1/(1-pr))]
+ a[,.(cutoff=cut,n=.N,treated=sum(alert),days=uniqueN(date),effective_n=sum(weight)^2/sum(weight^2),max_weight=max(weight),gcomp=mean(mu1-mu0),augmented=mean(score),weighted=weighted.mean(outcome[alert==1],weight[alert==1])-weighted.mean(outcome[alert==0],weight[alert==0]))]
+}))
+fwrite(s,'results/M1_support.csv')

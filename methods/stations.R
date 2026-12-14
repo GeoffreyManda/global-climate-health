@@ -1,0 +1,49 @@
+library(data.table)
+library(FNN)
+setDTthreads(2)
+set.seed(27091)
+stopifnot(file.exists("sources/2023.csv.gz"))
+p=fread(cmd="gzip -dc sources/2023.csv.gz | LC_ALL=C awk -F, '($3==\"TMAX\" || $3==\"TMIN\") && $6==\"\" && $4!=-9999 {print $1,$2,$3,$4}'",header=FALSE,col.names=c("id","date","field","value"),showProgress=FALSE)
+stopifnot(uniqueN(p,by=c('id','date','field'))==nrow(p),all(p$date%/%10000==2023))
+p[,month:=date%/%100%%100]
+m=p[,.(days=.N,t=mean(value)/10),by=.(id,month,field)]
+rm(p);invisible(gc())
+m=m[days>=25]
+m=m[,if(.N==12) .(t=mean(t),days=sum(days)),by=.(id,field)]
+inv=readLines("sources/stations_inventory.txt")
+inv=inv[substr(inv,32,35)%in%c('TMAX','TMIN')]
+s=unique(data.table(id=substr(inv,1,11),lat=as.numeric(substr(inv,13,20)),lon=as.numeric(substr(inv,22,30))))
+stopifnot(!anyDuplicated(s$id))
+d=merge(m,s,by="id")
+d[,cc:=substr(id,1,2)]
+fwrite(d,'results/stations_2023.csv')
+fwrite(d[,.(locations=uniqueN(id),measurements=sum(days)),by=.(cc,field)],'results/station_coverage.csv')
+xyz=function(lat,lon){a=lat*pi/180;b=lon*pi/180;cbind(cos(a)*cos(b),cos(a)*sin(b),sin(a))}
+# Hold out locations, including all co-located instruments, before calculating predictions.
+evalset=function(x){
+ x=x[,.(t=mean(t),cc=cc[1]),by=.(lat,lon)]
+ x[,fold:=sample(rep(1:5,length.out=.N))]
+ rbindlist(lapply(1:5,function(k){
+   ref=x[fold!=k];v=x[fold==k];tr=xyz(ref$lat,ref$lon)
+   estimate=function(r){
+    theta=runif(nrow(v),0,2*pi);dist=runif(nrow(v),0,r)/6371
+    a=v$lat*pi/180
+    b=asin(sin(a)*cos(dist)+cos(a)*sin(dist)*cos(theta))
+    lon=v$lon+atan2(sin(theta)*sin(dist)*cos(a),cos(dist)-sin(a)*sin(b))*180/pi
+    fit=get.knnx(tr,xyz(b*180/pi,lon),k=5)
+    vals=matrix(ref$t[fit$nn.index],ncol=5)
+    w=1/pmax(fit$nn.dist,1e-8)^2
+    data.table(distance=2*6371*asin(fit$nn.dist[,1]/2),nearest=vals[,1],idw=rowSums(vals*w)/rowSums(w))
+   }
+   raw=estimate(0);shifted=replicate(20,estimate(5)$idw)
+   data.table(cc=v$cc,lat=v$lat,lon=v$lon,fold=k,t=v$t,km=raw$distance,nearest=raw$nearest,idw=raw$idw,shifted=shifted[,1],avg_shifted=rowMeans(shifted))
+ }))
+}
+cv=d[,evalset(.SD),by=field]
+fwrite(cv,'results/M4_station_holdout.csv')
+l=melt(cv,id.vars=c('field','cc','lat','lon','fold','t','km'),variable.name='method')
+l[,distance:=cut(km,c(-1,25,100,Inf),labels=c('0–25','>25–100','>100'))]
+metrics=function(y,t)list(n=length(t),mae=mean(abs(y-t)),bias=mean(y-t),rmse=sqrt(mean((y-t)^2)))
+fwrite(l[,metrics(value,t),by=.(field,method,distance)],'results/M4_distance.csv')
+out=l[,metrics(value,t),by=.(field,method)]
+print(out);fwrite(out,'results/M4_global.csv')
